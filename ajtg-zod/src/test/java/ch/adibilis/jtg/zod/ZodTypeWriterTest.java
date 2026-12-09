@@ -7,6 +7,7 @@ import ch.adibilis.jtg.parser.SpringReflectionParser;
 import ch.adibilis.jtg.validation.Validation;
 import ch.adibilis.jtg.writer.GeneratorContext;
 import ch.adibilis.jtg.writer.TypeScriptFile;
+import ch.adibilis.jtg.zod.fixtures.MapSizeRequest;
 import ch.adibilis.jtg.zod.fixtures.PresenceRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -697,5 +698,137 @@ class ZodTypeWriterTest {
         assertThat(body).contains("export const SimpleRequestModel = z.object({");
         assertThat(body).contains("export type SimpleRequest = z.infer<typeof SimpleRequestModel>;");
         assertThat(body).doesNotContain("z.lazy");
+    }
+
+    // --- Regression: zod 4's ZodRecord has no .min()/.max(). @Size on a Map was emitted as
+    // z.record(...).min(0).max(10), which fails tsc (TS2339) in every consumer. Map bounds are
+    // now counted with a refine over Object.keys.
+
+    private String bodyOf(Class<?> dto) {
+        GeneratorConfig fixtureConfig = new GeneratorConfig(
+                List.of("ch.adibilis.jtg.zod.fixtures"), List.of("/out"), false, "", null, Map.of(), List.of(), 0
+        );
+        SpringReflectionParser parser = new SpringReflectionParser(fixtureConfig);
+        parser.resolveType(dto);
+        return new ZodTypeWriter()
+                .generate(new GeneratorContext(List.of(), parser.getNamedTypes(), fixtureConfig))
+                .stream().filter(f -> f.getRelativePath().endsWith("/" + dto.getSimpleName() + ".ts"))
+                .findFirst().orElseThrow().getBody();
+    }
+
+    @Test
+    void sizeWithMinAndMaxOnAMapCountsEntries() {
+        assertThat(bodyOf(MapSizeRequest.class)).contains(
+                "labels: z.record(z.string(), z.string())"
+                        + ".refine((m) => Object.keys(m).length >= 1, { message: \"must have at least 1 entry\" })"
+                        + ".refine((m) => Object.keys(m).length <= 10, { message: \"must have at most 10 entries\" }),");
+    }
+
+    @Test
+    void sizeWithOnlyMaxOnAMapEmitsOnlyTheUpperBound() {
+        assertThat(bodyOf(MapSizeRequest.class)).contains(
+                "fields: z.record(z.string(), z.string())"
+                        + ".refine((m) => Object.keys(m).length <= 10, { message: \"must have at most 10 entries\" })"
+                        + ".optional().nullable(),");
+    }
+
+    @Test
+    void notEmptyOnAMapRequiresOneEntry() {
+        assertThat(bodyOf(MapSizeRequest.class)).contains(
+                "counts: z.record(z.string(), z.number())"
+                        + ".refine((m) => Object.keys(m).length >= 1, { message: \"must have at least 1 entry\" }),");
+    }
+
+    @Test
+    void mapBoundsNeverUseMinOrMax() {
+        String body = bodyOf(MapSizeRequest.class);
+        assertThat(body).doesNotContainPattern("z\\.record\\([^\\n]*\\)\\.(min|max)\\(");
+    }
+
+    @Test
+    void sizeOnListsAndStringsKeepsMinAndMax() {
+        String body = bodyOf(MapSizeRequest.class);
+        assertThat(body).contains("tags: z.array(z.string()).min(1).max(10),");
+        assertThat(body).contains("note: z.string().min(0).max(20).optional().nullable(),");
+    }
+
+    @Test
+    void mapBoundUsesTheConstraintMessageWhenOneIsGiven() {
+        ObjectType dto = new ObjectType("TagRequest", "dto", List.of());
+        dto.setFields(List.of(
+                new Field("tags", new MapType(PrimitiveType.String, PrimitiveType.String), true,
+                        List.of(new Validation.Size(2, 5, "2 to 5 tags")))
+        ));
+        String body = new ZodTypeWriter().generate(new GeneratorContext(List.of(), Map.of("TagRequest", dto), config))
+                .getFirst().getBody();
+
+        assertThat(body).contains(
+                "tags: z.record(z.string(), z.string())"
+                        + ".refine((m) => Object.keys(m).length >= 2, { message: \"2 to 5 tags\" })"
+                        + ".refine((m) => Object.keys(m).length <= 5, { message: \"2 to 5 tags\" }),");
+    }
+
+    // --- Regression: z.bigint().min() takes a bigint; .min(5) failed tsc (TS2345).
+
+    @Test
+    void minAndMaxOnABigIntUseBigIntLiterals() {
+        ObjectType dto = new ObjectType("AmountRequest", "dto", List.of());
+        dto.setFields(List.of(
+                new Field("amount", PrimitiveType.BigInt, true,
+                        List.of(new Validation.Min(5, ""), new Validation.Max(10, "too much")))
+        ));
+        String body = new ZodTypeWriter().generate(new GeneratorContext(List.of(), Map.of("AmountRequest", dto), config))
+                .getFirst().getBody();
+
+        assertThat(body).contains("amount: z.bigint().min(5n).max(10n, { message: \"too much\" }),");
+    }
+
+    // --- A constraint with no zod form for the field's type is dropped (the server still
+    // enforces it) instead of emitted as a call that does not exist on that schema.
+
+    @Test
+    void dropsConstraintsThatDoNotApplyToTheFieldType() {
+        ObjectType dto = new ObjectType("OddRequest", "dto", List.of());
+        dto.setFields(List.of(
+                new Field("count", PrimitiveType.Int, true, List.of(new Validation.Size(1, 3, ""))),
+                new Field("code", PrimitiveType.String, true, List.of(new Validation.Min(3, ""))),
+                new Field("flag", PrimitiveType.Boolean, true, List.of(new Validation.NotEmpty(""))),
+                new Field("any", new TypeVar("T"), true, List.of(new Validation.Pattern("x", ""))),
+                new Field("ids", new ArrayType(PrimitiveType.Int), true, List.of(new Validation.Email("")))
+        ));
+        String body = new ZodTypeWriter().generate(new GeneratorContext(List.of(), Map.of("OddRequest", dto), config))
+                .getFirst().getBody();
+
+        assertThat(body).contains("count: z.number().int(),");
+        assertThat(body).contains("code: z.string(),");
+        assertThat(body).contains("flag: z.boolean(),");
+        assertThat(body).contains("any: z.any(),");
+        assertThat(body).contains("ids: z.array(z.number()),");
+    }
+
+    // A java.util.Optional field used to put its .optional().nullable() BEFORE the constraint
+    // chain: z.string().optional().nullable().min(1) does not compile.
+    @Test
+    void constraintsOnAnOptionalFieldApplyToTheWrappedType() {
+        ObjectType dto = new ObjectType("PatchRequest", "dto", List.of());
+        dto.setFields(List.of(
+                new Field("name", new OptionalType(PrimitiveType.String), true, List.of(new Validation.Size(1, 5, "")))
+        ));
+        String body = new ZodTypeWriter().generate(new GeneratorContext(List.of(), Map.of("PatchRequest", dto), config))
+                .getFirst().getBody();
+
+        assertThat(body).contains("name: z.string().min(1).max(5).optional().nullable(),");
+    }
+
+    @Test
+    void escapesQuotesAndBackslashesInMessages() {
+        ObjectType dto = new ObjectType("QuoteRequest", "dto", List.of());
+        dto.setFields(List.of(
+                new Field("age", PrimitiveType.Int, true, List.of(new Validation.Min(1, "say \"hi\" \\ bye")))
+        ));
+        String body = new ZodTypeWriter().generate(new GeneratorContext(List.of(), Map.of("QuoteRequest", dto), config))
+                .getFirst().getBody();
+
+        assertThat(body).contains("age: z.number().int().min(1, { message: \"say \\\"hi\\\" \\\\ bye\" }),");
     }
 }

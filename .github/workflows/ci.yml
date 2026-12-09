@@ -24,6 +24,12 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
+      # ZodOutputCompilesTest compiles the emitted schemas with tsc against zod 4.
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Build and test
         run: mvn verify --batch-mode
 

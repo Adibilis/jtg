@@ -33,10 +33,20 @@ public class TypeScriptFile {
         this.relativePath = relativePath;
     }
 
+    /**
+     * The import specifier from this file to {@code other}. Specifiers are always joined with
+     * '/': {@code Path.toString()} uses the platform separator, which on Windows wrote
+     * {@code '..\types\X'} into generated imports.
+     */
     public String resolveImportPath(TypeScriptFile other) {
         Path thisDir = Path.of(relativePath).getParent();
         Path otherPath = Path.of(other.relativePath.replaceAll("\\.ts$", ""));
-        String relative = thisDir.relativize(otherPath).toString();
+        Path relativized = thisDir.relativize(otherPath);
+        List<String> segments = new ArrayList<>();
+        for (Path segment : relativized) {
+            segments.add(segment.toString());
+        }
+        String relative = String.join("/", segments);
         if (!relative.startsWith(".")) {
             relative = "./" + relative;
         }
