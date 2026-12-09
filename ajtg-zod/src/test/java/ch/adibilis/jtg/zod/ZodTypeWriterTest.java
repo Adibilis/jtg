@@ -676,7 +676,7 @@ class ZodTypeWriterTest {
 
         String body = file.getBody();
         assertThat(body).contains("export interface OptionRequest {");
-        assertThat(body).contains("children?: OptionRequest[] | null;");
+        assertThat(body).contains("children?: OptionRequest[] | null | undefined;");
         assertThat(body).contains("export const OptionRequestModel: z.ZodType<OptionRequest> = z.lazy(() => z.object({");
         // the self-referential inference that TS rejects must be gone
         assertThat(body).doesNotContain("export type OptionRequest = z.infer<");
@@ -855,7 +855,10 @@ class ZodTypeWriterTest {
                         List.of(new Validation.Size(1, 10, "{min} to {max} tags"))),
                 new Field("age", PrimitiveType.Int, true, List.of(new Validation.Min(18, "at least {value}"))),
                 new Field("labels", new MapType(PrimitiveType.String, PrimitiveType.String), true,
-                        List.of(new Validation.Size(0, 3, "${validatedValue} is too big")))
+                        List.of(new Validation.Size(0, 3, "${validatedValue} is too big"))),
+                new Field("codes", new MapType(PrimitiveType.String, PrimitiveType.String), true,
+                        List.of(new Validation.NotEmpty("need ${validatedValue}"))),
+                new Field("mail", PrimitiveType.String, true, List.of(new Validation.Email("bad {x}")))
         ));
         String body = new ZodTypeWriter().generate(new GeneratorContext(List.of(), Map.of("PlaceholderRequest", dto), config))
                 .getFirst().getBody();
@@ -865,6 +868,9 @@ class ZodTypeWriterTest {
         // An expression the generator cannot evaluate falls back to the default wording.
         assertThat(body).contains("labels: z.record(z.string(), z.string())"
                 + ".refine((m) => Object.keys(m).length <= 3, { message: \"must have at most 3 entries\" }),");
+        assertThat(body).contains("codes: z.record(z.string(), z.string())"
+                + ".refine((m) => Object.keys(m).length >= 1, { message: \"must have at least 1 entry\" }),");
+        assertThat(body).contains("mail: z.string().email(),");
     }
 
     // The interface of a recursive schema must be what the schema infers, or z.ZodType<T> fails tsc
@@ -891,12 +897,12 @@ class ZodTypeWriterTest {
 
         assertThat(body).contains("""
                 export interface Node {
-                    nick?: string | null;
+                    nick?: string | null | undefined;
                     created: string;
                     color: 'RED' | 'GREEN';
                     leaf: z.infer<typeof LeafModel>;
                     byColor: Partial<Record<'RED' | 'GREEN', Node>>;
-                    children?: Node[] | null;
+                    children?: Node[] | null | undefined;
                 }
                 """);
     }

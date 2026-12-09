@@ -165,7 +165,8 @@ public class ZodTypeWriter implements Writer {
                 Type type = field.type() instanceof OptionalType o ? o.subType() : field.type();
                 body.append("    ").append(field.name()).append(optional ? "?" : "").append(": ")
                         .append(inferredType(type, obj.getName()))
-                        .append(optional ? " | null" : "").append(";\n");
+                        // "| undefined" too: under exactOptionalPropertyTypes "?" alone does not admit it.
+                        .append(optional ? " | null | undefined" : "").append(";\n");
             }
             body.append("}\n\n");
 
@@ -369,12 +370,12 @@ public class ZodTypeWriter implements Writer {
             case Validation.NotBlank n -> shape == Shape.STRING ? ".regex(/\\S/)" : "";
             // Presence only — the constraint is expressed by omitting .optional().
             case Validation.NotNull n -> "";
-            case Validation.NotEmpty n -> size(1, Integer.MAX_VALUE, n.message(), shape);
+            case Validation.NotEmpty n -> size(1, Integer.MAX_VALUE, interpolate(n.message(), Map.of()), shape);
             // @Pattern matches the whole value, a JS regex any substring: anchor it, grouped so an
             // alternation ("de|fr") is anchored as a whole.
             case Validation.Pattern p -> shape == Shape.STRING
                     ? ".regex(/^(?:" + escapeSlashes(p.regexp()) + ")$/)" : "";
-            case Validation.Email e -> shape == Shape.STRING ? ".email(" + messageArg(e.message()) + ")" : "";
+            case Validation.Email e -> shape == Shape.STRING ? ".email(" + messageArg(interpolate(e.message(), Map.of())) + ")" : "";
         };
     }
 
