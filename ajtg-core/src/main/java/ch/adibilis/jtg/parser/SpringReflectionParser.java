@@ -25,6 +25,7 @@ import tools.jackson.databind.annotation.JsonNaming;
 import org.springframework.web.bind.annotation.*;
 
 import java.lang.annotation.Annotation;
+import java.lang.reflect.AnnotatedParameterizedType;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -344,10 +345,16 @@ public class SpringReflectionParser {
             }
             Type resolvedType = resolveType(fieldType);
 
-            List<Validation> validations = extractValidations(javaField);
+            List<Validation> validations = extractValidations(javaField.getAnnotations());
             boolean required = hasPresenceConstraint(validations) || !hasNullableAnnotation(javaField);
 
-            fields.add(new Field(fieldName, resolvedType, required, validations));
+            // Bean Validation applies a constraint to an Optional's content only when it is written on
+            // the type argument (Optional<@Size(max = 5) String>); the writers put such constraints on
+            // the wrapped type. They do not make the field required: the Optional may still be empty.
+            List<Validation> all = new ArrayList<>(validations);
+            all.addAll(optionalContentValidations(javaField));
+
+            fields.add(new Field(fieldName, resolvedType, required, all));
         }
     }
 
@@ -366,10 +373,20 @@ public class SpringReflectionParser {
                 .anyMatch(a -> a.annotationType().getSimpleName().equals("Nullable"));
     }
 
-    private List<Validation> extractValidations(java.lang.reflect.Field field) {
+    private List<Validation> optionalContentValidations(java.lang.reflect.Field field) {
+        if (field.getAnnotatedType() instanceof AnnotatedParameterizedType apt
+                && apt.getType() instanceof ParameterizedType pt
+                && pt.getRawType() instanceof Class<?> raw
+                && raw.getName().equals(Optional.class.getName())) {
+            return extractValidations(apt.getAnnotatedActualTypeArguments()[0].getAnnotations());
+        }
+        return List.of();
+    }
+
+    private List<Validation> extractValidations(Annotation[] annotations) {
         List<Validation> validations = new ArrayList<>();
 
-        for (Annotation ann : field.getAnnotations()) {
+        for (Annotation ann : annotations) {
             if (!appliesByDefault(ann)) continue;
             try {
                 switch (ann.annotationType().getSimpleName()) {

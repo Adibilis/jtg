@@ -1,0 +1,9 @@
+{
+    "name": "ajtg-zod-compile-check",
+    "private": true,
+    "description": "Compiles ajtg-zod output against zod 4 the way consumers do (see ZodOutputCompilesTest). Versions match core's packages/api-types.",
+    "devDependencies": {
+        "typescript": "^5",
+        "zod": "^4.1.12"
+    }
+}

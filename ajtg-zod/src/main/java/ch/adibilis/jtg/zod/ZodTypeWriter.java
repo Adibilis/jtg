@@ -4,7 +4,6 @@ import ch.adibilis.jtg.config.GeneratorConfig;
 import ch.adibilis.jtg.model.types.*;
 import ch.adibilis.jtg.validation.Validation;
 import ch.adibilis.jtg.writer.*;
-import ch.adibilis.jtg.writer.TypeScriptTypeMapper;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -156,12 +155,18 @@ public class ZodTypeWriter implements Writer {
         boolean recursive = isSelfReferential(obj);
 
         if (recursive) {
+            // The interface has to be exactly what the schema infers, or z.ZodType<T> fails tsc.
+            // So it is rendered from the same rules as the schema, not with TypeScriptTypeMapper
+            // (which types dates as Date, names enums and DTOs this file does not import, and
+            // types an enum-keyed map as a full Record).
             body.append("export interface ").append(obj.getName()).append(" {\n");
             for (Field field : obj.getFields()) {
-                boolean optional = !field.required() && !hasPresenceConstraint(field);
+                boolean optional = isOptional(field);
+                Type type = field.type() instanceof OptionalType o ? o.subType() : field.type();
                 body.append("    ").append(field.name()).append(optional ? "?" : "").append(": ")
-                        .append(TypeScriptTypeMapper.map(field.type(), config))
-                        .append(optional ? " | null" : "").append(";\n");
+                        .append(inferredType(type, obj.getName()))
+                        // "| undefined" too: under exactOptionalPropertyTypes "?" alone does not admit it.
+                        .append(optional ? " | null | undefined" : "").append(";\n");
             }
             body.append("}\n\n");
 
@@ -198,23 +203,85 @@ public class ZodTypeWriter implements Writer {
     }
 
     private String zodField(Field field, GeneratorConfig config) {
-        StringBuilder sb = new StringBuilder();
-        sb.append(zodType(field.type(), config));
+        // A java.util.Optional field is constrained through its content (Optional<@Size(max = 5)
+        // String>): the chain sits on the wrapped schema, ZodOptional/ZodNullable have no .min().
+        Type type = field.type();
+        if (type instanceof OptionalType o) type = o.subType();
 
-        // Append validation chains
+        StringBuilder sb = new StringBuilder();
+        sb.append(zodType(type, config));
+
+        Shape shape = shapeOf(type);
         for (Validation v : field.validations()) {
-            sb.append(zodValidation(v));
+            sb.append(zodValidation(v, shape));
         }
 
-        // A presence constraint beats the nullability flag. The parser already folds
-        // @NotNull/@NotBlank/@NotEmpty into Field.required(); this guard covers Fields built
-        // elsewhere. Emitting .optional() on a required field makes the schema fail OPEN:
-        // parse({}) would succeed, since .optional() short-circuits the whole chain.
-        if (!field.required() && !hasPresenceConstraint(field)) {
+        if (isOptional(field)) {
             sb.append(".optional().nullable()");
         }
 
         return sb.toString();
+    }
+
+    /**
+     * An Optional field may always be empty, whatever constrains its content. Otherwise a
+     * presence constraint beats the nullability flag: the parser already folds
+     * @NotNull/@NotBlank/@NotEmpty into Field.required(), this guard covers Fields built
+     * elsewhere. Emitting .optional() on a required field makes the schema fail OPEN:
+     * parse({}) would succeed, since .optional() short-circuits the whole chain.
+     */
+    private boolean isOptional(Field field) {
+        return field.type() instanceof OptionalType
+                || (!field.required() && !hasPresenceConstraint(field));
+    }
+
+    /** The TypeScript type z.infer gives for {@link #zodNestedType}'s schema of this type. */
+    private String inferredType(Type type, String selfName) {
+        return switch (type) {
+            case PrimitiveType p -> switch (p) {
+                case Int, Double -> "number";
+                case BigInt -> "bigint";
+                case String, Date, LocalDate -> "string";
+                case Boolean -> "boolean";
+                case File -> "File";
+                case Void -> "void";
+                case Unknown -> "unknown";
+            };
+            case ArrayType a -> {
+                String element = inferredType(a.subType(), selfName);
+                yield (element.contains(" | ") ? "(" + element + ")" : element) + "[]";
+            }
+            case MapType m -> {
+                String record = "Record<" + inferredType(m.keyType(), selfName) + ", "
+                        + inferredType(m.valueType(), selfName) + ">";
+                yield m.keyType() instanceof EnumType ? "Partial<" + record + ">" : record;
+            }
+            case OptionalType o -> inferredType(o.subType(), selfName) + " | null | undefined";
+            case EnumType e -> e.values().stream().map(v -> "'" + v + "'").collect(Collectors.joining(" | "));
+            case ObjectType o -> o.getName().equals(selfName) ? selfName : "z.infer<typeof " + o.getName() + "Model>";
+            default -> "any";
+        };
+    }
+
+    /**
+     * What a field's schema is, as far as constraints go. Each Bean Validation constraint maps
+     * to a different zod call per shape (a record has no .min()/.max(), a bigint bound needs a
+     * bigint literal), and to none at all on a shape zod cannot check it on.
+     */
+    private enum Shape { STRING, NUMBER, BIGINT, ARRAY, MAP, OTHER }
+
+    private Shape shapeOf(Type type) {
+        return switch (type) {
+            case PrimitiveType p -> switch (p) {
+                case String, Date, LocalDate -> Shape.STRING;
+                case Int, Double -> Shape.NUMBER;
+                case BigInt -> Shape.BIGINT;
+                default -> Shape.OTHER;
+            };
+            case ArrayType a -> Shape.ARRAY;
+            case MapType m -> Shape.MAP;
+            default -> Shape.OTHER;
+        };
     }
 
     private boolean hasPresenceConstraint(Field field) {
@@ -228,7 +295,7 @@ public class ZodTypeWriter implements Writer {
         return switch (type) {
             case PrimitiveType p -> zodPrimitive(p);
             case ArrayType a -> "z.array(" + zodNestedType(a.subType(), config) + ")";
-            case MapType m -> "z.record(" + zodNestedType(m.keyType(), config) + ", " + zodNestedType(m.valueType(), config) + ")";
+            case MapType m -> zodRecord(m, config);
             case OptionalType o -> zodType(o.subType(), config) + ".optional().nullable()";
             case EnumType e -> "z.enum([" + e.values().stream().map(v -> "'" + v + "'").collect(Collectors.joining(", ")) + "])";
             case ObjectType o -> o.getName() + "Model";
@@ -245,13 +312,20 @@ public class ZodTypeWriter implements Writer {
         return switch (type) {
             case PrimitiveType p -> zodPrimitiveNested(p);
             case ArrayType a -> "z.array(" + zodNestedType(a.subType(), config) + ")";
-            case MapType m -> "z.record(" + zodNestedType(m.keyType(), config) + ", " + zodNestedType(m.valueType(), config) + ")";
+            case MapType m -> zodRecord(m, config);
             case OptionalType o -> zodNestedType(o.subType(), config) + ".optional().nullable()";
             case EnumType e -> "z.enum([" + e.values().stream().map(v -> "'" + v + "'").collect(Collectors.joining(", ")) + "])";
             case ObjectType o -> o.getName() + "Model";
             case TypeVar t -> "z.any()";
             default -> "z.any()";
         };
+    }
+
+    // zod 4's z.record with an enum key is exhaustive: {A: 'x'} fails for keys A|B. A Java
+    // Map<Enum, V> holds any subset of the keys, which is z.partialRecord.
+    private String zodRecord(MapType m, GeneratorConfig config) {
+        return (m.keyType() instanceof EnumType ? "z.partialRecord(" : "z.record(")
+                + zodNestedType(m.keyType(), config) + ", " + zodNestedType(m.valueType(), config) + ")";
     }
 
     private String zodPrimitive(PrimitiveType p) {
@@ -280,24 +354,78 @@ public class ZodTypeWriter implements Writer {
         };
     }
 
-    private String zodValidation(Validation v) {
+    /**
+     * The zod call for one constraint on a schema of the given shape, or "" when zod has no way
+     * to check that constraint there (e.g. @Size on a number, @Pattern on a list). A dropped
+     * constraint is still enforced by the server; an emitted one that does not exist on the
+     * schema type breaks every consumer's tsc.
+     */
+    private String zodValidation(Validation v, Shape shape) {
         return switch (v) {
-            case Validation.Min m -> ".min(" + m.value() + withMessage(m.message()) + ")";
-            case Validation.Max m -> ".max(" + m.value() + withMessage(m.message()) + ")";
-            // @Size with no explicit max defaults to Integer.MAX_VALUE; emitting it
-            // as .max(2147483647) is noise that constrains nothing.
-            case Validation.Size s -> ".min(" + s.min() + ")"
-                    + (s.max() == Integer.MAX_VALUE ? "" : ".max(" + s.max() + ")");
+            case Validation.Min m -> bound("min", m.value(), interpolate(m.message(), Map.of("value", m.value())), shape);
+            case Validation.Max m -> bound("max", m.value(), interpolate(m.message(), Map.of("value", m.value())), shape);
+            case Validation.Size s -> size(s.min(), s.max(),
+                    interpolate(s.message(), Map.of("min", s.min(), "max", s.max())), shape);
             // @NotBlank needs one non-whitespace character; /.+/ let "   " through.
-            case Validation.NotBlank n -> ".regex(/\\S/)";
+            case Validation.NotBlank n -> shape == Shape.STRING ? ".regex(/\\S/)" : "";
             // Presence only — the constraint is expressed by omitting .optional().
             case Validation.NotNull n -> "";
-            case Validation.NotEmpty n -> ".min(1)";
+            case Validation.NotEmpty n -> size(1, Integer.MAX_VALUE, interpolate(n.message(), Map.of()), shape);
             // @Pattern matches the whole value, a JS regex any substring: anchor it, grouped so an
             // alternation ("de|fr") is anchored as a whole.
-            case Validation.Pattern p -> ".regex(/^(?:" + escapeSlashes(p.regexp()) + ")$/)";
-            case Validation.Email e -> ".email(" + messageArg(e.message()) + ")";
+            case Validation.Pattern p -> shape == Shape.STRING
+                    ? ".regex(/^(?:" + escapeSlashes(p.regexp()) + ")$/)" : "";
+            case Validation.Email e -> shape == Shape.STRING ? ".email(" + messageArg(interpolate(e.message(), Map.of())) + ")" : "";
         };
+    }
+
+    /** @Min/@Max: numeric only. Hibernate also reads them on numeric strings; zod's string .min() is a length. */
+    private String bound(String method, long value, String message, Shape shape) {
+        return switch (shape) {
+            case NUMBER -> "." + method + "(" + value + withMessage(message) + ")";
+            case BIGINT -> "." + method + "(" + value + "n" + withMessage(message) + ")";
+            default -> "";
+        };
+    }
+
+    /**
+     * @Size and @NotEmpty. Strings and arrays take .min()/.max(). zod 4's ZodRecord has neither,
+     * so a map's entries are counted in a refine; min 0 is left out there, it checks nothing.
+     * The message is not emitted on .min()/.max() (zod's own wording is used, as before);
+     * a refine's default ("Invalid input") says nothing, so it gets the constraint's message
+     * or a wording of its own.
+     */
+    private String size(int min, int max, String message, Shape shape) {
+        // @Size with no explicit max defaults to Integer.MAX_VALUE; emitting it
+        // as .max(2147483647) is noise that constrains nothing.
+        boolean hasMax = max != Integer.MAX_VALUE;
+        return switch (shape) {
+            case STRING, ARRAY -> ".min(" + min + ")" + (hasMax ? ".max(" + max + ")" : "");
+            case MAP -> (min > 0 ? entryCount(">=", min, "at least", message) : "")
+                    + (hasMax ? entryCount("<=", max, "at most", message) : "");
+            default -> "";
+        };
+    }
+
+    private String entryCount(String op, int n, String phrase, String message) {
+        String text = message == null || message.isEmpty()
+                ? "must have " + phrase + " " + n + (n == 1 ? " entry" : " entries")
+                : message;
+        return ".refine((m) => Object.keys(m).length " + op + " " + n + withMessage(text) + ")";
+    }
+
+    /**
+     * Fills a constraint message's {min}/{max}/{value} the way Hibernate would. A message that
+     * still holds a placeholder or expression afterwards would reach users verbatim, so it is
+     * dropped and the default wording is used.
+     */
+    private String interpolate(String message, Map<String, ? extends Number> params) {
+        if (message == null || message.isEmpty()) return message;
+        String out = message;
+        for (Map.Entry<String, ? extends Number> p : params.entrySet()) {
+            out = out.replace("{" + p.getKey() + "}", String.valueOf(p.getValue()));
+        }
+        return out.contains("{") ? "" : out;
     }
 
     // A bare '/' ends a JS regex literal early ("^https?://" turns the rest into a comment).
@@ -319,12 +447,29 @@ public class ZodTypeWriter implements Writer {
 
     private String withMessage(String message) {
         if (message == null || message.isEmpty()) return "";
-        return ", { message: \"" + message + "\" }";
+        return ", " + messageArg(message);
     }
 
     private String messageArg(String message) {
         if (message == null || message.isEmpty()) return "";
-        return "{ message: \"" + message + "\" }";
+        return "{ message: " + jsString(message) + " }";
+    }
+
+    // A message is free text: a quote or backslash in it would end or corrupt the literal.
+    private String jsString(String text) {
+        StringBuilder out = new StringBuilder(text.length() + 2).append('"');
+        for (char c : text.toCharArray()) {
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\u2028' -> out.append("\\u2028");
+                case '\u2029' -> out.append("\\u2029");
+                default -> out.append(c);
+            }
+        }
+        return out.append('"').toString();
     }
 
     private TypeScriptFile generateZodEnum(EnumType e, GeneratorConfig config) {
