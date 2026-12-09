@@ -182,8 +182,15 @@ How a constraint is emitted depends on the field's type:
 | `@NotBlank` / `@Pattern` / `@Email` | `.regex(/\S/)` / `.regex(/^(?:…)$/)` / `.email()` | — | — | — | — |
 
 zod 4's `z.record` has no `.min()`/`.max()`, so a map's size is checked with a refine (a min of 0
-is left out). A constraint marked — has no zod form for that type and is left out of the schema;
-the server still enforces it. Constraints on a `java.util.Optional` field apply to its content.
+is left out). zod runs a refine only once the map's entries are valid, so a map with an invalid
+value reports that value and not its size. A map with an enum key is a `z.partialRecord`: a Java
+`Map<Color, V>` may hold any subset of the keys.
+
+A constraint marked — has no zod form for that type and is left out of the schema; the server still
+enforces it. Constraints on an `Optional`'s content are read where Bean Validation reads them, on the
+type argument (`Optional<@Size(max = 5) String>`), and apply to the wrapped value; the field stays
+optional. `{min}`, `{max}` and `{value}` in a message are filled in; a message with any other
+placeholder or expression gets the default wording.
 
 ### Nullability
 

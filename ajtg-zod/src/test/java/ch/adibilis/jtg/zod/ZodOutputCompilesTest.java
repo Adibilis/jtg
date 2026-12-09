@@ -30,7 +30,8 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * every constraint on every kind of field type, so a constraint emitted onto a schema that has
  * no such method fails here instead of in a consumer's build.
  * <p>
- * Needs node and npm. Without them the test is skipped locally and fails on CI (CI set).
+ * Needs node (20+, for the global File) and npm. Without them, or offline without an earlier
+ * install, the test is skipped locally; on CI (CI set) it fails instead.
  */
 class ZodOutputCompilesTest {
 
@@ -48,11 +49,18 @@ class ZodOutputCompilesTest {
         prepareWorkDir();
         writeGeneratedFiles(generate());
 
-        if (!Files.isDirectory(WORK.resolve("node_modules/zod"))) {
-            run(npm(), "ci", "--no-audit", "--no-fund");
+        // Both packages, so an interrupted install is not taken for a finished one.
+        if (!Files.exists(WORK.resolve("node_modules/zod/package.json"))
+                || !Files.exists(WORK.resolve("node_modules/typescript/bin/tsc"))) {
+            deleteRecursively(WORK.resolve("node_modules"));
+            Result install = exec(npm(), "ci", "--no-audit", "--no-fund");
+            // Offline without a cached install: nothing to check against. CI must not skip.
+            assumeTrue(onCi || install.exitCode() == 0,
+                    "npm ci failed (offline?), skipping the tsc check:\n" + install.output());
+            assertSucceeded(install, npm() + " ci");
         }
-        run("node", "node_modules/typescript/bin/tsc", "-p", ".");
-        run("node", "dist/runtime-check.js");
+        assertSucceeded(exec("node", "node_modules/typescript/bin/tsc", "-p", "."), "tsc");
+        assertSucceeded(exec("node", "dist/runtime-check.js"), "runtime-check");
     }
 
     private List<TypeScriptFile> generate() {
@@ -72,27 +80,53 @@ class ZodOutputCompilesTest {
     }
 
     /**
-     * One field per (constraint, field type) pair, required and optional alike, plus a
-     * referenced object, an enum and a self-referential type so imports and z.lazy() are
-     * compiled too.
+     * One field per (constraint, field type) pair, each both required and optional; a
+     * self-referential type holding every field type, so its hand-written interface is checked
+     * against what the schema infers; and RuntimeCases, which runtime-check.ts parses values
+     * against.
      */
     private List<Type> constraintMatrix() {
         ObjectType ref = new ObjectType("MatrixRef", "matrix", List.of());
         ref.setFields(List.of(new Field("id", PrimitiveType.String, true, List.of())));
 
-        ObjectType tree = new ObjectType("MatrixTree", "matrix", List.of());
-        tree.setFields(List.of(
-                new Field("name", PrimitiveType.String, true, List.of(new Validation.Size(1, 10, ""))),
-                new Field("children", new ArrayType(tree), false, List.of(new Validation.Size(0, 5, "")))
+        EnumType color = new EnumType("MatrixColor", List.of("RED", "GREEN"), "matrix");
+
+        List<Type> fieldTypes = new ArrayList<>();
+        for (PrimitiveType p : PrimitiveType.values()) fieldTypes.add(p);
+        fieldTypes.addAll(List.of(
+                new ArrayType(PrimitiveType.String),
+                new ArrayType(ref),
+                new ArrayType(new OptionalType(PrimitiveType.String)),
+                new MapType(PrimitiveType.String, PrimitiveType.String),
+                new MapType(PrimitiveType.String, ref),
+                new MapType(PrimitiveType.String, new ArrayType(PrimitiveType.Int)),
+                new MapType(color, PrimitiveType.String),
+                new MapType(color, ref),
+                new OptionalType(PrimitiveType.String),
+                new OptionalType(new MapType(PrimitiveType.String, PrimitiveType.Int)),
+                new OptionalType(ref),
+                color,
+                ref,
+                new TypeVar("T")
         ));
 
-        EnumType color = new EnumType("MatrixColor", List.of("RED", "GREEN"), "matrix");
+        ObjectType tree = new ObjectType("MatrixTree", "matrix", List.of());
+        List<Field> treeFields = new ArrayList<>();
+        List<Type> treeTypes = new ArrayList<>(fieldTypes);
+        treeTypes.addAll(List.of(tree, new ArrayType(tree), new MapType(color, tree), new OptionalType(tree)));
+        int t = 0;
+        for (Type type : treeTypes) {
+            treeFields.add(new Field("req" + t, type, true, List.of(new Validation.NotNull(""))));
+            treeFields.add(new Field("opt" + t, type, false, List.of(new Validation.Size(0, 5, ""))));
+            t++;
+        }
+        tree.setFields(treeFields);
 
         List<Validation> constraints = List.of(
                 new Validation.Min(1, ""),
-                new Validation.Max(10, "at most \"10\" \\ ten"),
+                new Validation.Max(10, "at most \"{value}\" \\ ten"),
                 new Validation.Size(1, 10, ""),
-                new Validation.Size(0, 10, "between 0 and 10"),
+                new Validation.Size(0, 10, "between {min} and {max}"),
                 new Validation.Size(2, Integer.MAX_VALUE, ""),
                 new Validation.NotBlank(""),
                 new Validation.NotNull(""),
@@ -101,26 +135,12 @@ class ZodOutputCompilesTest {
                 new Validation.Email("bad email")
         );
 
-        List<Type> fieldTypes = new ArrayList<>();
-        for (PrimitiveType p : PrimitiveType.values()) fieldTypes.add(p);
-        fieldTypes.addAll(List.of(
-                new ArrayType(PrimitiveType.String),
-                new ArrayType(ref),
-                new MapType(PrimitiveType.String, PrimitiveType.String),
-                new MapType(PrimitiveType.String, ref),
-                new MapType(PrimitiveType.String, new ArrayType(PrimitiveType.Int)),
-                new OptionalType(PrimitiveType.String),
-                new OptionalType(new MapType(PrimitiveType.String, PrimitiveType.Int)),
-                color,
-                ref,
-                new TypeVar("T")
-        ));
-
         List<Field> fields = new ArrayList<>();
         int i = 0;
         for (Validation constraint : constraints) {
             for (Type type : fieldTypes) {
-                fields.add(new Field("f" + i, type, i % 2 == 0, List.of(constraint)));
+                fields.add(new Field("req" + i, type, true, List.of(constraint)));
+                fields.add(new Field("opt" + i, type, false, List.of(constraint)));
                 i++;
             }
         }
@@ -130,7 +150,18 @@ class ZodOutputCompilesTest {
 
         ObjectType matrix = new ObjectType("ConstraintMatrix", "matrix", List.of());
         matrix.setFields(fields);
-        return List.of(ref, tree, color, matrix);
+
+        ObjectType runtime = new ObjectType("RuntimeCases", "matrix", List.of());
+        runtime.setFields(List.of(
+                new Field("amount", PrimitiveType.BigInt, true,
+                        List.of(new Validation.Min(5, ""), new Validation.Max(10, "at most {value}"))),
+                new Field("nick", new OptionalType(PrimitiveType.String), true, List.of(new Validation.Size(1, 5, ""))),
+                new Field("tags", new MapType(PrimitiveType.String, PrimitiveType.String), true,
+                        List.of(new Validation.Size(2, 5, "{min} to {max} tags"))),
+                new Field("colors", new MapType(color, PrimitiveType.String), true,
+                        List.of(new Validation.Size(0, 1, "")))
+        ));
+        return List.of(ref, tree, color, matrix, runtime);
     }
 
     private void prepareWorkDir() throws IOException {
@@ -159,26 +190,41 @@ class ZodOutputCompilesTest {
         }
     }
 
-    private void run(String... command) throws Exception {
+    private record Result(int exitCode, String output) {}
+
+    // Output goes to a file, not a pipe: reading a pipe blocks until the process exits, so the
+    // timeout could never fire on a hung npm or tsc.
+    private Result exec(String... command) throws Exception {
+        Path log = WORK.resolve("exec.log");
         Process process = new ProcessBuilder(command)
                 .directory(WORK.toFile())
                 .redirectErrorStream(true)
+                .redirectOutput(log.toFile())
                 .start();
-        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         if (!process.waitFor(5, TimeUnit.MINUTES)) {
-            process.destroyForcibly();
-            throw new AssertionError(String.join(" ", command) + " timed out");
+            process.destroyForcibly().waitFor();
+            throw new AssertionError(String.join(" ", command) + " timed out:\n" + Files.readString(log));
         }
-        assertThat(process.exitValue())
-                .withFailMessage("%s failed (exit %d):%n%s", String.join(" ", command), process.exitValue(), output)
+        return new Result(process.exitValue(), Files.readString(log));
+    }
+
+    private static void assertSucceeded(Result result, String what) {
+        assertThat(result.exitCode())
+                .withFailMessage("%s failed (exit %d):%n%s", what, result.exitCode(), result.output())
                 .isZero();
     }
 
     private static boolean commandAvailable(String... command) {
         try {
-            Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
-            process.getInputStream().readAllBytes();
-            return process.waitFor(30, TimeUnit.SECONDS) && process.exitValue() == 0;
+            Process process = new ProcessBuilder(command)
+                    .redirectErrorStream(true)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .start();
+            if (!process.waitFor(30, TimeUnit.SECONDS)) {
+                process.destroyForcibly();
+                return false;
+            }
+            return process.exitValue() == 0;
         } catch (IOException | InterruptedException e) {
             return false;
         }

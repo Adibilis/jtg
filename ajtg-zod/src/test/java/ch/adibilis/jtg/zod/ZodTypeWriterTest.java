@@ -8,6 +8,7 @@ import ch.adibilis.jtg.validation.Validation;
 import ch.adibilis.jtg.writer.GeneratorContext;
 import ch.adibilis.jtg.writer.TypeScriptFile;
 import ch.adibilis.jtg.zod.fixtures.MapSizeRequest;
+import ch.adibilis.jtg.zod.fixtures.OptionalContentRequest;
 import ch.adibilis.jtg.zod.fixtures.PresenceRequest;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -818,6 +819,86 @@ class ZodTypeWriterTest {
                 .getFirst().getBody();
 
         assertThat(body).contains("name: z.string().min(1).max(5).optional().nullable(),");
+    }
+
+    // Bean Validation reads an Optional's content constraints from the type argument; the parser
+    // used to ignore them. They constrain the content and leave the field optional.
+    @Test
+    void readsConstraintsOnTheTypeArgumentOfAnOptional() {
+        String body = bodyOf(OptionalContentRequest.class);
+        assertThat(body).contains("nick: z.string().min(1).max(5).optional().nullable(),");
+        assertThat(body).contains("title: z.string().regex(/\\S/).optional().nullable(),");
+    }
+
+    // zod 4's z.record with an enum key requires every key; a Java Map<Enum, V> holds any subset.
+    @Test
+    void enumKeyedMapIsAPartialRecord() {
+        EnumType color = new EnumType("Color", List.of("RED", "GREEN"), "dto");
+        ObjectType dto = new ObjectType("PaletteRequest", "dto", List.of());
+        dto.setFields(List.of(
+                new Field("names", new MapType(color, PrimitiveType.String), true, List.of(new Validation.Size(0, 1, ""))),
+                new Field("nested", new ArrayType(new MapType(color, PrimitiveType.Int)), true, List.of())
+        ));
+        String body = new ZodTypeWriter().generate(new GeneratorContext(List.of(), Map.of("PaletteRequest", dto), config))
+                .getFirst().getBody();
+
+        assertThat(body).contains("names: z.partialRecord(z.enum(['RED', 'GREEN']), z.string())"
+                + ".refine((m) => Object.keys(m).length <= 1, { message: \"must have at most 1 entry\" }),");
+        assertThat(body).contains("nested: z.array(z.partialRecord(z.enum(['RED', 'GREEN']), z.number())),");
+    }
+
+    @Test
+    void fillsMinMaxAndValuePlaceholdersInMessages() {
+        ObjectType dto = new ObjectType("PlaceholderRequest", "dto", List.of());
+        dto.setFields(List.of(
+                new Field("tags", new MapType(PrimitiveType.String, PrimitiveType.String), true,
+                        List.of(new Validation.Size(1, 10, "{min} to {max} tags"))),
+                new Field("age", PrimitiveType.Int, true, List.of(new Validation.Min(18, "at least {value}"))),
+                new Field("labels", new MapType(PrimitiveType.String, PrimitiveType.String), true,
+                        List.of(new Validation.Size(0, 3, "${validatedValue} is too big")))
+        ));
+        String body = new ZodTypeWriter().generate(new GeneratorContext(List.of(), Map.of("PlaceholderRequest", dto), config))
+                .getFirst().getBody();
+
+        assertThat(body).contains(".refine((m) => Object.keys(m).length >= 1, { message: \"1 to 10 tags\" })");
+        assertThat(body).contains("age: z.number().int().min(18, { message: \"at least 18\" }),");
+        // An expression the generator cannot evaluate falls back to the default wording.
+        assertThat(body).contains("labels: z.record(z.string(), z.string())"
+                + ".refine((m) => Object.keys(m).length <= 3, { message: \"must have at most 3 entries\" }),");
+    }
+
+    // The interface of a recursive schema must be what the schema infers, or z.ZodType<T> fails tsc
+    // (an Optional field was "name: string | null" against an inferred "name?: string | null").
+    @Test
+    void recursiveInterfaceMatchesWhatTheSchemaInfers() {
+        EnumType color = new EnumType("Color", List.of("RED", "GREEN"), "dto");
+        ObjectType ref = new ObjectType("Leaf", "dto", List.of());
+        ref.setFields(List.of(new Field("id", PrimitiveType.String, true, List.of())));
+        ObjectType node = new ObjectType("Node", "dto", List.of());
+        node.setFields(List.of(
+                new Field("nick", new OptionalType(PrimitiveType.String), true, List.of()),
+                new Field("created", PrimitiveType.Date, true, List.of(new Validation.NotNull(""))),
+                new Field("color", color, true, List.of()),
+                new Field("leaf", ref, true, List.of()),
+                new Field("byColor", new MapType(color, node), true, List.of()),
+                new Field("children", new ArrayType(node), false, List.of())
+        ));
+        Map<String, Type> types = new LinkedHashMap<>();
+        types.put("Leaf", ref);
+        types.put("Node", node);
+        String body = new ZodTypeWriter().generate(new GeneratorContext(List.of(), types, config)).stream()
+                .filter(f -> f.getRelativePath().endsWith("/Node.ts")).findFirst().orElseThrow().getBody();
+
+        assertThat(body).contains("""
+                export interface Node {
+                    nick?: string | null;
+                    created: string;
+                    color: 'RED' | 'GREEN';
+                    leaf: z.infer<typeof LeafModel>;
+                    byColor: Partial<Record<'RED' | 'GREEN', Node>>;
+                    children?: Node[] | null;
+                }
+                """);
     }
 
     @Test
