@@ -268,7 +268,11 @@ public class AngularServiceWriter implements Writer {
         String url = buildUrl(ep);
 
         sb.append("        return this.http.").append(httpMethod);
-        sb.append("<").append(payloadType).append(">");
+        // HttpClient's responseType: 'text' overloads take no type argument; passing one would
+        // select the JSON overload, which rejects 'text'.
+        if (!ep.isTextResponse()) {
+            sb.append("<").append(payloadType).append(">");
+        }
         sb.append("(\n");
         sb.append("            this.baseURL + `").append(url).append("`");
 
@@ -434,6 +438,7 @@ public class AngularServiceWriter implements Writer {
         }
 
         if (withResponse) parts.add("observe: 'response'");
+        if (ep.isTextResponse()) parts.add("responseType: 'text'");
         parts.add(CONTEXT_PARAM);
 
         return "{ " + String.join(", ", parts) + " }";

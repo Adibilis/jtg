@@ -653,4 +653,74 @@ class AngularServiceWriterTest {
                     .hasMessageContaining("AuditController." + ep.getMethodName());
         }
     }
+
+    // --- responseType: 'text' for a String body ---
+
+    @Test
+    void requestsTextForStringResponse() {
+        Endpoint ep = makeEndpoint("InvoiceController", "numberPreview", HttpMethod.GET,
+                "/api/invoice/number-preview", PrimitiveType.String);
+        ep.setTextResponse(true);
+
+        assertThat(generateBody(ep)).contains("""
+                    numberPreview(context?: HttpContext): Observable<string> {
+                        return this.http.get(
+                            this.baseURL + `/api/invoice/number-preview`,
+                            { headers, responseType: 'text', context }
+                        );
+                    }
+                """);
+    }
+
+    @Test
+    void requestsTextOnPostWithBodyAndOnWithResponseVariant() {
+        Endpoint ep = makeEndpoint("TemplateController", "render", HttpMethod.POST,
+                "/api/template", PrimitiveType.String);
+        ep.setBody(new ObjectType("TemplateRequest", "template", List.of()));
+        ep.setResponseEntity(true);
+        ep.setTextResponse(true);
+
+        assertThat(generateBody(ep)).contains("""
+                    render(body: TemplateRequest, context?: HttpContext): Observable<string> {
+                        return this.http.post(
+                            this.baseURL + `/api/template`,
+                            body,
+                            { headers, responseType: 'text', context }
+                        );
+                    }
+                """).contains("""
+                    renderWithResponse(body: TemplateRequest, context?: HttpContext): Observable<HttpResponse<string>> {
+                        return this.http.post(
+                            this.baseURL + `/api/template`,
+                            body,
+                            { headers, observe: 'response', responseType: 'text', context }
+                        );
+                    }
+                """);
+    }
+
+    @Test
+    void requestsTextOnDeleteWithBody() {
+        Endpoint ep = makeEndpoint("TemplateController", "remove", HttpMethod.DELETE,
+                "/api/template", PrimitiveType.String);
+        ep.setBody(new ArrayType(PrimitiveType.Int));
+        ep.setTextResponse(true);
+
+        assertThat(generateBody(ep)).contains("""
+                        return this.http.delete(
+                            this.baseURL + `/api/template`,
+                            { headers, body, responseType: 'text', context }
+                        );
+                """);
+    }
+
+    @Test
+    void stringTypedValueWithoutTextFlagStaysJson() {
+        Endpoint ep = makeEndpoint("TokenController", "id", HttpMethod.GET,
+                "/api/token/id", PrimitiveType.String);
+
+        assertThat(generateBody(ep))
+                .contains("return this.http.get<string>(")
+                .doesNotContain("responseType");
+    }
 }

@@ -26,6 +26,11 @@ public class Endpoint {
      * returning {@code Observable<HttpResponse<T>>} for reading response headers (e.g. ETag).
      */
     private boolean responseEntity;
+    /**
+     * True when the Java method returns {@code java.lang.String}, bare or inside
+     * {@code ResponseEntity}/{@code Mono}: Spring writes that body as plain text, not JSON.
+     */
+    private boolean textResponse;
 
     public String getClassName() { return className; }
     public void setClassName(String className) { this.className = className; }
@@ -45,4 +50,6 @@ public class Endpoint {
     public List<HeaderParam> getHeaders() { return headers; }
     public boolean isResponseEntity() { return responseEntity; }
     public void setResponseEntity(boolean responseEntity) { this.responseEntity = responseEntity; }
+    public boolean isTextResponse() { return textResponse; }
+    public void setTextResponse(boolean textResponse) { this.textResponse = textResponse; }
 }

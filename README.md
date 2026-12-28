@@ -151,12 +151,20 @@ export class UserService {
             { headers, context }
         );
     }
+
+    getDisplayName(id: string, context?: HttpContext): Observable<string> {
+        return this.http.get(
+            this.baseURL + `/api/users/${id}/display-name`,
+            { headers, responseType: 'text', context }
+        );
+    }
 }
 ```
 
 Every method takes an optional trailing `context?: HttpContext`, passed to `HttpClient` as-is, so callers can
 set `HttpContextToken`s for their interceptors. An endpoint parameter named `context` would collide with it and
-fails the generation.
+fails the generation. A method that returns `java.lang.String` (bare, or in `ResponseEntity`/`Mono`) requests
+`responseType: 'text'`, because Spring writes a `String` body as plain text rather than JSON.
 
 ### Zod Schemas (`ajtg-zod`)
 
