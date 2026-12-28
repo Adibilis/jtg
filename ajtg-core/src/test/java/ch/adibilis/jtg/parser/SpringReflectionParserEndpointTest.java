@@ -259,4 +259,30 @@ class SpringReflectionParserEndpointTest {
 
         assertThat(raw.isResponseEntity()).isFalse();
     }
+
+    @Test
+    void marksStringReturnsAsTextResponse() {
+        List<Endpoint> endpoints = parser.parseController(TestTextController.class);
+
+        assertThat(endpoints)
+                .filteredOn(Endpoint::isTextResponse)
+                .extracting(Endpoint::getMethodName)
+                .containsExactlyInAnyOrder("plain", "entity", "mono");
+        assertThat(endpoints).filteredOn(e -> e.getMethodName().equals("plain"))
+                .extracting(Endpoint::getReturnType).containsExactly(PrimitiveType.String);
+    }
+
+    @Test
+    void typeCustomMappedToStringIsNotATextResponse() {
+        GeneratorConfig config = new GeneratorConfig(
+                List.of("ch.adibilis.jtg.parser.fixtures"),
+                List.of("/out"), false, "", null, Map.of("UUID", "string"), List.of(), 0
+        );
+        Endpoint uuid = new SpringReflectionParser(config).parseController(TestTextController.class).stream()
+                .filter(e -> e.getMethodName().equals("uuid"))
+                .findFirst().orElseThrow();
+
+        assertThat(uuid.getReturnType()).isEqualTo(PrimitiveType.String);
+        assertThat(uuid.isTextResponse()).isFalse();
+    }
 }

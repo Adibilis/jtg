@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class AngularServiceWriterTest {
 
@@ -70,7 +71,7 @@ class AngularServiceWriterTest {
         List<TypeScriptFile> files = writer.generate(ctx);
 
         String body = files.get(0).getBody();
-        assertThat(body).contains("getUser(id: string): Observable<UserResponse>");
+        assertThat(body).contains("getUser(id: string, context?: HttpContext): Observable<UserResponse>");
         assertThat(body).contains("return this.http.get<UserResponse>");
         assertThat(body).contains("${id}");
     }
@@ -89,7 +90,7 @@ class AngularServiceWriterTest {
         List<TypeScriptFile> files = writer.generate(ctx);
 
         String body = files.get(0).getBody();
-        assertThat(body).contains("createUser(body: CreateUserRequest): Observable<UserResponse>");
+        assertThat(body).contains("createUser(body: CreateUserRequest, context?: HttpContext): Observable<UserResponse>");
         assertThat(body).contains("this.http.post<UserResponse>");
         assertThat(body).contains("body");
     }
@@ -239,7 +240,7 @@ class AngularServiceWriterTest {
         String body = files.get(0).getBody();
 
         // Signature type stays Date for LocalDate — only serialization changes.
-        assertThat(body).contains("listInvoices(invoiceDate: Date, updatedAfter?: Date): Observable<InvoiceResponse[]>");
+        assertThat(body).contains("listInvoices(invoiceDate: Date, updatedAfter?: Date, context?: HttpContext): Observable<InvoiceResponse[]>");
         // LocalDate is pre-formatted date-only before hitting toHttpParams.
         assertThat(body).contains("const params = toHttpParams({ invoiceDate: formatLocalDate(invoiceDate), updatedAfter });");
         assertThat(body).contains("import { formatLocalDate, toHttpParams } from '../utils/http-params';");
@@ -265,7 +266,7 @@ class AngularServiceWriterTest {
         List<TypeScriptFile> files = writer.generate(ctx);
         String body = files.get(0).getBody();
 
-        assertThat(body).contains("getSchedule(scheduleDate: Date): Observable<ScheduleResponse>");
+        assertThat(body).contains("getSchedule(scheduleDate: Date, context?: HttpContext): Observable<ScheduleResponse>");
         assertThat(body).contains("${formatLocalDate(scheduleDate)}");
         assertThat(body).contains("import { formatLocalDate } from '../utils/http-params';");
     }
@@ -388,10 +389,10 @@ class AngularServiceWriterTest {
         AngularServiceWriter writer = new AngularServiceWriter();
         String body = writer.generate(ctx).get(0).getBody();
 
-        assertThat(body).contains("replace(body: ContactRequest, contactId: number, ifMatch: string): Observable<ContactResponse>");
+        assertThat(body).contains("replace(body: ContactRequest, contactId: number, ifMatch: string, context?: HttpContext): Observable<ContactResponse>");
         assertThat(body).contains("const requestHeaders: Record<string, string> = { ...headers };");
         assertThat(body).contains("requestHeaders['If-Match'] = ifMatch;");
-        assertThat(body).contains("{ headers: requestHeaders }");
+        assertThat(body).contains("{ headers: requestHeaders, context }");
     }
 
     @Test
@@ -406,7 +407,7 @@ class AngularServiceWriterTest {
         AngularServiceWriter writer = new AngularServiceWriter();
         String body = writer.generate(ctx).get(0).getBody();
 
-        assertThat(body).contains("getUser(id: string, traceId?: string): Observable<UserResponse>");
+        assertThat(body).contains("getUser(id: string, traceId?: string, context?: HttpContext): Observable<UserResponse>");
         assertThat(body).contains("if (traceId) {");
         assertThat(body).contains("requestHeaders['X-Trace-Id'] = traceId;");
     }
@@ -428,11 +429,11 @@ class AngularServiceWriterTest {
         String body = writer.generate(ctx).get(0).getBody();
 
         // Plain method still present, unwrapped return type, unbroken.
-        assertThat(body).contains("replace(body: ContactRequest, contactId: number, ifMatch: string): Observable<ContactResponse>");
+        assertThat(body).contains("replace(body: ContactRequest, contactId: number, ifMatch: string, context?: HttpContext): Observable<ContactResponse>");
         // New response-observing variant.
-        assertThat(body).contains("replaceWithResponse(body: ContactRequest, contactId: number, ifMatch: string): Observable<HttpResponse<ContactResponse>>");
+        assertThat(body).contains("replaceWithResponse(body: ContactRequest, contactId: number, ifMatch: string, context?: HttpContext): Observable<HttpResponse<ContactResponse>>");
         assertThat(body).contains("observe: 'response'");
-        assertThat(body).contains("import { HttpClient, HttpResponse } from '@angular/common/http';");
+        assertThat(body).contains("import { HttpClient, HttpContext, HttpResponse } from '@angular/common/http';");
     }
 
     @Test
@@ -506,5 +507,220 @@ class AngularServiceWriterTest {
         TypeScriptFile file = writer.generate(ctx).get(0);
 
         assertThat(file.getBody()).contains("import LegacyDto from '../types/LegacyDto';");
+    }
+
+    // --- context?: HttpContext ---
+
+    private String generateBody(Endpoint ep) {
+        GeneratorContext ctx = new GeneratorContext(List.of(ep), Map.of(), config);
+        return new AngularServiceWriter().generate(ctx).get(0).getBody();
+    }
+
+    @Test
+    void importsHttpContext() {
+        Endpoint ep = makeEndpoint("UserController", "getUser", HttpMethod.GET,
+                "/api/users/{id}", new ObjectType("UserResponse", "user", List.of()));
+        ep.getUrlArgs().add(new Field("id", PrimitiveType.String));
+
+        assertThat(generateBody(ep)).contains("import { HttpClient, HttpContext } from '@angular/common/http';");
+    }
+
+    @Test
+    void passesContextOnPlainCall() {
+        Endpoint ep = makeEndpoint("UserController", "listUsers", HttpMethod.GET,
+                "/api/users", new ArrayType(new ObjectType("UserResponse", "user", List.of())));
+        ep.getParams().add(new Field("filter", PrimitiveType.String, false));
+
+        assertThat(generateBody(ep)).contains("""
+                    listUsers(filter?: string, context?: HttpContext): Observable<UserResponse[]> {
+                        const params = toHttpParams({ filter });
+                        return this.http.get<UserResponse[]>(
+                            this.baseURL + `/api/users`,
+                            { headers, params, context }
+                        );
+                    }
+                """);
+    }
+
+    @Test
+    void passesContextOnCallWithoutParams() {
+        Endpoint ep = makeEndpoint("UserController", "create", HttpMethod.POST,
+                "/api/users", PrimitiveType.Void);
+
+        assertThat(generateBody(ep)).contains("""
+                    create(context?: HttpContext): Observable<void> {
+                        return this.http.post<void>(
+                            this.baseURL + `/api/users`,
+                            null,
+                            { headers, context }
+                        );
+                    }
+                """);
+    }
+
+    @Test
+    void passesContextOnDeleteWithBody() {
+        Endpoint ep = makeEndpoint("UserController", "deleteMany", HttpMethod.DELETE,
+                "/api/users", PrimitiveType.Void);
+        ep.setBody(new ArrayType(PrimitiveType.Int));
+
+        assertThat(generateBody(ep)).contains("""
+                    deleteMany(body: number[], context?: HttpContext): Observable<void> {
+                        return this.http.delete<void>(
+                            this.baseURL + `/api/users`,
+                            { headers, body, context }
+                        );
+                    }
+                """);
+    }
+
+    @Test
+    void passesContextOnFileUpload() {
+        Endpoint ep = makeEndpoint("FileController", "upload", HttpMethod.POST,
+                "/api/files", new ObjectType("FileResponse", "common", List.of()));
+        ep.getFileParams().add(new Field("file", PrimitiveType.File));
+
+        assertThat(generateBody(ep)).contains("""
+                    upload(file: File, context?: HttpContext): Observable<FileResponse> {
+                        const formData = new FormData();
+                        formData.append('file', file);
+                        return this.http.post<FileResponse>(
+                            this.baseURL + `/api/files`,
+                            formData,
+                            { context }
+                        );
+                    }
+                """);
+    }
+
+    @Test
+    void passesContextOnWithResponseVariant() {
+        Endpoint ep = makeEndpoint("ContactController", "get", HttpMethod.GET,
+                "/api/contact/{contactId}", new ObjectType("ContactResponse", "contact", List.of()));
+        ep.getUrlArgs().add(new Field("contactId", PrimitiveType.Int));
+        ep.setResponseEntity(true);
+
+        assertThat(generateBody(ep)).contains("""
+                    getWithResponse(contactId: number, context?: HttpContext): Observable<HttpResponse<ContactResponse>> {
+                        return this.http.get<ContactResponse>(
+                            this.baseURL + `/api/contact/${contactId}`,
+                            { headers, observe: 'response', context }
+                        );
+                    }
+                """);
+    }
+
+    @Test
+    void contextComesAfterOptionalQueryAndHeaderParams() {
+        Endpoint ep = makeEndpoint("UserController", "getUser", HttpMethod.GET,
+                "/api/users/{id}", new ObjectType("UserResponse", "user", List.of()));
+        ep.getUrlArgs().add(new Field("id", PrimitiveType.String));
+        ep.getHeaders().add(new HeaderParam(new Field("traceId", PrimitiveType.String, false), "X-Trace-Id"));
+        ep.getParams().add(new Field("expand", PrimitiveType.Boolean, true));
+
+        assertThat(generateBody(ep))
+                .contains("getUser(id: string, expand: boolean, traceId?: string, context?: HttpContext)")
+                .contains("{ headers: requestHeaders, params, context }");
+    }
+
+    @Test
+    void failsWhenAnEndpointDeclaresAParameterNamedContext() {
+        Endpoint ep = makeEndpoint("AuditController", "list", HttpMethod.GET,
+                "/api/audit", PrimitiveType.Void);
+        ep.getParams().add(new Field("context", PrimitiveType.String, false));
+        GeneratorContext ctx = new GeneratorContext(List.of(ep), Map.of(), config);
+
+        assertThatThrownBy(() -> new AngularServiceWriter().generate(ctx))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("AuditController.list")
+                .hasMessageContaining("GET /api/audit")
+                .hasMessageContaining("parameter named 'context'");
+    }
+
+    @Test
+    void failsWhenAPathVariableOrHeaderIsNamedContext() {
+        Endpoint path = makeEndpoint("AuditController", "get", HttpMethod.GET,
+                "/api/audit/{context}", PrimitiveType.Void);
+        path.getUrlArgs().add(new Field("context", PrimitiveType.String));
+        Endpoint header = makeEndpoint("AuditController", "head", HttpMethod.GET,
+                "/api/audit", PrimitiveType.Void);
+        header.getHeaders().add(new HeaderParam(new Field("context", PrimitiveType.String, true), "X-Context"));
+
+        for (Endpoint ep : List.of(path, header)) {
+            GeneratorContext ctx = new GeneratorContext(List.of(ep), Map.of(), config);
+            assertThatThrownBy(() -> new AngularServiceWriter().generate(ctx))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("AuditController." + ep.getMethodName());
+        }
+    }
+
+    // --- responseType: 'text' for a String body ---
+
+    @Test
+    void requestsTextForStringResponse() {
+        Endpoint ep = makeEndpoint("InvoiceController", "numberPreview", HttpMethod.GET,
+                "/api/invoice/number-preview", PrimitiveType.String);
+        ep.setTextResponse(true);
+
+        assertThat(generateBody(ep)).contains("""
+                    numberPreview(context?: HttpContext): Observable<string> {
+                        return this.http.get(
+                            this.baseURL + `/api/invoice/number-preview`,
+                            { headers, responseType: 'text', context }
+                        );
+                    }
+                """);
+    }
+
+    @Test
+    void requestsTextOnPostWithBodyAndOnWithResponseVariant() {
+        Endpoint ep = makeEndpoint("TemplateController", "render", HttpMethod.POST,
+                "/api/template", PrimitiveType.String);
+        ep.setBody(new ObjectType("TemplateRequest", "template", List.of()));
+        ep.setResponseEntity(true);
+        ep.setTextResponse(true);
+
+        assertThat(generateBody(ep)).contains("""
+                    render(body: TemplateRequest, context?: HttpContext): Observable<string> {
+                        return this.http.post(
+                            this.baseURL + `/api/template`,
+                            body,
+                            { headers, responseType: 'text', context }
+                        );
+                    }
+                """).contains("""
+                    renderWithResponse(body: TemplateRequest, context?: HttpContext): Observable<HttpResponse<string>> {
+                        return this.http.post(
+                            this.baseURL + `/api/template`,
+                            body,
+                            { headers, observe: 'response', responseType: 'text', context }
+                        );
+                    }
+                """);
+    }
+
+    @Test
+    void requestsTextOnDeleteWithBody() {
+        Endpoint ep = makeEndpoint("TemplateController", "remove", HttpMethod.DELETE,
+                "/api/template", PrimitiveType.String);
+        ep.setBody(new ArrayType(PrimitiveType.Int));
+        ep.setTextResponse(true);
+
+        assertThat(generateBody(ep)).contains("""
+                        return this.http.delete(
+                            this.baseURL + `/api/template`,
+                            { headers, body, responseType: 'text', context }
+                        );
+                """);
+    }
+
+    @Test
+    void stringTypedValueWithoutTextFlagStaysJson() {
+        Endpoint ep = makeEndpoint("TokenController", "id", HttpMethod.GET,
+                "/api/token/id", PrimitiveType.String);
+
+        assertThat(generateBody(ep))
+                .contains("return this.http.get<string>(")
+                .doesNotContain("responseType");
     }
 }

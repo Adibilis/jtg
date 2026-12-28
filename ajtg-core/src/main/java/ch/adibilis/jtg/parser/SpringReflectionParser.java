@@ -559,6 +559,7 @@ public class SpringReflectionParser {
                 java.lang.reflect.Type returnType = method.getGenericReturnType();
                 endpoint.setReturnType(resolveReturnType(returnType));
                 endpoint.setResponseEntity(isParameterizedResponseEntity(returnType));
+                endpoint.setTextResponse(isStringReturn(returnType));
 
                 // Parameters
                 parseParameters(method, endpoint);
@@ -579,6 +580,19 @@ public class SpringReflectionParser {
             return RESPONSE_ENTITY_TYPES.contains(raw.getName());
         }
         return false;
+    }
+
+    // A type custom-mapped to "string" (a UUID, say) still goes through Jackson as a JSON
+    // string, so only java.lang.String itself counts as a plain-text body.
+    private boolean isStringReturn(java.lang.reflect.Type returnType) {
+        if (returnType instanceof ParameterizedType pt) {
+            String rawName = ((Class<?>) pt.getRawType()).getName();
+            if (RESPONSE_ENTITY_TYPES.contains(rawName) || rawName.equals("reactor.core.publisher.Mono")) {
+                return isStringReturn(pt.getActualTypeArguments()[0]);
+            }
+            return false;
+        }
+        return returnType == String.class && !config.customTypeMappings().containsKey("String");
     }
 
     private Type resolveReturnType(java.lang.reflect.Type returnType) {
